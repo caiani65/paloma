@@ -1,0 +1,125 @@
+import os
+import pandas as pd
+from Bio import Entrez
+from Bio import SeqIO
+from tqdm import tqdm
+
+# Coloque seu e-mail (O NCBI exige para evitar bloqueios)
+Entrez.email = "seu_email@exemplo.com"
+banco_de_dados = "nucleotide"
+
+# Nova query: Organismo específico, banco RefSeq, título "complete genome" e exclusão da palavra "atypical"
+termo_busca = '("Klebsiella pneumoniae subsp. pneumoniae"[Organism]) AND srcdb_refseq[PROP] AND "complete genome"[Title] NOT atypical[All Fields]'
+
+print(f"Iniciando a busca no NCBI (Banco: {banco_de_dados})...")
+
+# 1. BUSCA (Pegando os IDs)
+handle = Entrez.esearch(db=banco_de_dados, term=termo_busca, retmax=5000) # retmax aumentado caso haja muitos genomas
+record = Entrez.read(handle)
+handle.close()
+
+ids = record["IdList"]
+total_ids = len(ids)
+print(f"Total de genomas encontrados para baixar: {total_ids}\n")
+
+dados = []
+descartados = 0
+
+# Tamanho do lote reduzido para 10!
+# Genomas completos são pesados (~5MB a 6MB cada arquivo GenBank). 
+# Lotes muito grandes causarão erro de TimeOut no NCBI.
+batch_size = 10 
+
+if total_ids > 0:
+    # 2. DOWNLOAD EM LOTES COM BARRA DE PROGRESSO
+    with tqdm(total=total_ids, desc="Baixando e extraindo", unit=" genomas", colour="green") as pbar:
+        
+        for start in range(0, total_ids, batch_size):
+            end = min(total_ids, start + batch_size)
+            batch_ids = ids[start:end] 
+            
+            try:
+                # Faz o download do lote atual
+                fetch_handle = Entrez.efetch(
+                    db=banco_de_dados,
+                    id=batch_ids,
+                    rettype="gb",   # Baixando o arquivo GenBank completo (com metadados)
+                    retmode="text"
+                )
+                
+                # Lê os registros de uma vez
+                records = SeqIO.parse(fetch_handle, "genbank")
+                
+                # Extração de metadados
+                for seq_record in records:
+                    organismo = seq_record.annotations.get("organism", "NA")
+                    country = "NA"
+                    host = "NA"
+                    isolation_source = "NA"
+                    
+                    artigo_titulo = "Sem título"
+                    artigo_jornal = "Não publicado/Direto no GenBank"
+                    pubmed_id = "NA"
+                    
+                    if "references" in seq_record.annotations and len(seq_record.annotations["references"]) > 0:
+                        ref = seq_record.annotations["references"][0] 
+                        artigo_titulo = ref.title if ref.title else "Sem título"
+                        artigo_jornal = ref.journal if ref.journal else "Não publicado"
+                        pubmed_id = ref.pubmed_id if ref.pubmed_id else "NA"
+
+                    for feature in seq_record.features:
+                        if feature.type == "source":
+                            if "country" in feature.qualifiers:
+                                country = feature.qualifiers["country"][0].split(":")[0]
+                            elif "geo_loc_name" in feature.qualifiers:
+                                country = feature.qualifiers["geo_loc_name"][0].split(":")[0]
+                            
+                            if "host" in feature.qualifiers:
+                                host = feature.qualifiers["host"][0]
+                            
+                            if "isolation_source" in feature.qualifiers:
+                                isolation_source = feature.qualifiers["isolation_source"][0]
+
+                    if country != "NA":
+                        dados.append({
+                            "Identificacao (Accession)": seq_record.id,
+                            "Organismo": organismo,
+                            "Pais": country,
+                            "Hospedeiro (Host)": host,
+                            "Fonte (Isolation Source)": isolation_source,
+                            "Tamanho (pb)": len(seq_record.seq), # Adicionado tamanho do genoma
+                            "Titulo do Artigo": artigo_titulo,
+                            "Revista/Jornal": artigo_jornal,
+                            "PubMed ID": pubmed_id
+                        })
+                    else:
+                        descartados += 1
+                        
+                    pbar.update(1) 
+                
+                fetch_handle.close()
+                
+            except Exception as e:
+                tqdm.write(f"\nErro ao processar o lote {start}-{end}: {e}")
+                pbar.update(len(batch_ids)) 
+
+# 3. GERAÇÃO DA PLANILHA
+df = pd.DataFrame(dados)
+print("\n==========================================")
+print("RESUMO DA EXTRAÇÃO:")
+print(f" - Salvos na planilha (Com país): {len(dados)}")
+print(f" - Descartados (Sem país): {descartados}")
+print("==========================================\n")
+
+if len(dados) > 0:
+    nome_arquivo = "Kpneumoniae_Genomas_RefSeq.xlsx"
+    try:
+        df.to_excel(nome_arquivo, index=False)
+        caminho_completo = os.path.abspath(nome_arquivo)
+        print(f"Planilha gerada com sucesso EXATAMENTE aqui:\n{caminho_completo}")
+        print("\nPrévia dos dados:")
+        print(df[['Identificacao (Accession)', 'Pais', 'Tamanho (pb)']].head())
+    except Exception as e:
+        print(f"Erro ao salvar a planilha: {e}")
+else:
+    print("Nenhuma sequência com país foi encontrada nessa amostra.")
